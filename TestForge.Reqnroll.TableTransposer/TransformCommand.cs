@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel.Design;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using Task = System.Threading.Tasks.Task;
 
@@ -91,83 +92,163 @@ namespace VSTableTransformExtension
         {
             ThreadHelper.ThrowIfNotOnUIThread();
 
-            // Get the selected text:
-            DTE dte = (DTE)Package.GetGlobalService(typeof(DTE));
-            Document activeDocument = dte.ActiveDocument;
-            TextDocument textDocument = (TextDocument)activeDocument.Object("");
-
-            var startPoint = textDocument.Selection.TopPoint.CreateEditPoint();
-            var endPoint = textDocument.Selection.BottomPoint.CreateEditPoint();
-            var selectedText = startPoint.GetText(endPoint);
-
-            // Write your logic here to transform the selected text:
-            var lines = selectedText.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
-
-            if (lines.Length == 2 && lines.First().Count(x => x == '|') > 2)
+            try
             {
+                var dte = Package.GetGlobalService(typeof(DTE)) as DTE;
+                var document = dte?.ActiveDocument;
+                if (document == null || document.ReadOnly)
+                {
+                    ShowWarning("Open a writable text document and select a table first.");
+                    return;
+                }
+
+                if (!(document.Object("TextDocument") is TextDocument textDocument))
+                {
+                    ShowWarning("The active document is not a text document.");
+                    return;
+                }
+
+                var startPoint = textDocument.Selection.TopPoint.CreateEditPoint();
+                var endPoint = textDocument.Selection.BottomPoint.CreateEditPoint();
+                if (startPoint.AbsoluteCharOffset == endPoint.AbsoluteCharOffset)
+                {
+                    ShowWarning("Select the table rows to transform.");
+                    return;
+                }
+
+                // An end point at the start of a line excludes that line from the selection.
+                if (endPoint.LineCharOffset == 1 && endPoint.Line > startPoint.Line)
+                    endPoint.LineUp(1);
+                startPoint.StartOfLine();
+                endPoint.EndOfLine();
+
+                var selectedText = startPoint.GetText(endPoint);
                 var page = (OptionsPage)package.GetDialogPage(typeof(OptionsPage));
-                var firstHeader = page.FirstHeader;
-                var secondHeader = page.SecondHeader;
-
-                var properties = lines[0].Split('|');
-                var values = lines[1].Split('|');
-
-                for (var i = 0; i < properties.Length; i++)
+                if (!TableTransformer.TryTransform(selectedText, page.FirstHeader, page.SecondHeader, out var transformed, out var error))
                 {
-                    properties[i] = properties[i].Trim();
-                    values[i] = values[i].Trim();
+                    ShowWarning(error);
+                    return;
                 }
 
-                // Transform lines into a dictionary
-                var dict = new Dictionary<string, string>();
-                for (var i = 0; i < properties.Length; i++)
-                {
-                    dict[properties[i]] = values[i];
-                }
-
-                var stringBuilder = new StringBuilder();
-                stringBuilder.AppendLine($"| {firstHeader} | {secondHeader} |");
-                foreach (var pair in dict.OrderBy(x => x.Key))
-                {
-                    if (pair.Key.Length > 0)
-                    {
-                        stringBuilder.AppendLine($"| {pair.Key} | {pair.Value} |");
-                    }
-                }
-
-                // Replace the selected text with the transformed one
-                startPoint.ReplaceText(endPoint, stringBuilder.ToString(), (int)vsEPReplaceTextOptions.vsEPReplaceTextAutoformat);
+                startPoint.ReplaceText(endPoint, transformed, 0);
             }
-            else if (lines.Count() > 2 && lines.First().Count(c => c == '|') == 3)
+            catch (COMException ex)
             {
-                var dict = new Dictionary<string, string>();
-                foreach (var line in lines.Skip(1))
+                ShowWarning("Unable to transform the selected text: " + ex.Message);
+            }
+        }
+
+        private void ShowWarning(string message)
+        {
+            VsShellUtilities.ShowMessageBox(
+                this.package, message, "Table Transform", OLEMSGICON.OLEMSGICON_WARNING,
+                OLEMSGBUTTON.OLEMSGBUTTON_OK, OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+        }
+    }
+
+    internal static class TableTransformer
+    {
+        internal static bool TryTransform(string text, string firstHeader, string secondHeader, out string result, out string error)
+        {
+            result = null;
+            error = null;
+            if (string.IsNullOrEmpty(text))
+            {
+                error = "Select a complete table with a header and at least one data row.";
+                return false;
+            }
+
+            var newlineIndex = text.IndexOfAny(new[] { '\r', '\n' });
+            if (newlineIndex < 0)
+            {
+                error = "Select a complete table with at least two rows.";
+                return false;
+            }
+
+            var newline = text[newlineIndex] == '\r' && newlineIndex + 1 < text.Length && text[newlineIndex + 1] == '\n' ? "\r\n" : text[newlineIndex].ToString();
+            var hasTrailingNewline = text.EndsWith("\r", StringComparison.Ordinal) || text.EndsWith("\n", StringComparison.Ordinal);
+            var lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None)
+                .Where(line => !string.IsNullOrWhiteSpace(line)).ToList();
+
+            var rows = new List<List<string>>();
+            foreach (var line in lines)
+            {
+                if (!TryParseRow(line, out var cells) || cells.Count < 1)
                 {
-                    var cells = line.Split('|');
-                    if (cells.Length == 4)
-                    {
-                        dict[cells[1].Trim()] = cells[2].Trim();
-                    }
+                    error = "Each selected row must be a complete pipe-delimited table row with at least one cell.";
+                    return false;
                 }
+                rows.Add(cells);
+            }
 
-                var transformedText = $"|{string.Join("|", dict.Keys)}|\n|{string.Join("|", dict.Values)}|";
+            if (rows.Count < 2 || rows.Any(row => row.Count != rows[0].Count))
+            {
+                error = "Select a header and at least one data row; all rows must have the same number of cells.";
+                return false;
+            }
 
-                // Replace the selected text with the transformed text
-                startPoint.ReplaceText(endPoint, transformedText, (int)vsEPReplaceTextOptions.vsEPReplaceTextAutoformat);
+            var vertical = rows[0].Count == 2 && (rows.Count > 2 ||
+                string.Equals(rows[0][0], firstHeader?.Trim(), StringComparison.OrdinalIgnoreCase));
+            var outputRows = new List<List<string>>();
+            if (vertical)
+            {
+                outputRows.Add(rows.Skip(1).Select(row => row[0]).ToList());
+                outputRows.Add(rows.Skip(1).Select(row => row[1]).ToList());
+            }
+            else if (rows.Count == 2)
+            {
+                if (!IsValidHeader(firstHeader) || !IsValidHeader(secondHeader))
+                {
+                    error = "Configure non-empty column headers without pipes or line breaks in the extension options.";
+                    return false;
+                }
+                outputRows.Add(new List<string> { firstHeader.Trim(), secondHeader.Trim() });
+                foreach (var i in Enumerable.Range(0, rows[0].Count).OrderBy(index => rows[0][index]))
+                    outputRows.Add(new List<string> { rows[0][i], rows[1][i] });
             }
             else
             {
-                // Show an error message
-                var message = "Selected text doesn't match expected format.";
-                var title = "Table Transform";
-                VsShellUtilities.ShowMessageBox(
-                    this.package,
-                    message,
-                    title,
-                    OLEMSGICON.OLEMSGICON_WARNING,
-                    OLEMSGBUTTON.OLEMSGBUTTON_OK,
-                    OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+                error = "Select either a two-row horizontal table or a two-column vertical table.";
+                return false;
             }
+
+            var firstIndent = lines[0].Substring(0, lines[0].Length - lines[0].TrimStart().Length);
+            var laterIndent = firstIndent.Length > 0 ? firstIndent : lines[1].Substring(0, lines[1].Length - lines[1].TrimStart().Length);
+            result = string.Join(newline, outputRows.Select((row, i) => (i == 0 ? firstIndent : laterIndent) + "| " + string.Join(" | ", row) + " |"));
+            if (hasTrailingNewline)
+                result += newline;
+            return true;
+        }
+
+        private static bool IsValidHeader(string header)
+        {
+            return !string.IsNullOrWhiteSpace(header) && header.IndexOfAny(new[] { '|', '\r', '\n' }) < 0;
+        }
+
+        private static bool TryParseRow(string line, out List<string> cells)
+        {
+            cells = new List<string>();
+            var trimmed = line.Trim();
+            if (trimmed.Length < 2 || trimmed[0] != '|')
+                return false;
+
+            var cell = new StringBuilder();
+            var backslashes = 0;
+            for (var i = 1; i < trimmed.Length; i++)
+            {
+                var c = trimmed[i];
+                if (c == '|' && backslashes % 2 == 0)
+                {
+                    cells.Add(cell.ToString().Trim());
+                    cell.Clear();
+                }
+                else
+                {
+                    cell.Append(c);
+                }
+                backslashes = c == '\\' ? backslashes + 1 : 0;
+            }
+            return trimmed[trimmed.Length - 1] == '|' && cell.Length == 0;
         }
     }
 }
